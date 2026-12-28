@@ -1,4 +1,5 @@
 import "server-only";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 // Cliente HTTP de Mercado Público compartido por la sincronización y las páginas.
 // La API rechaza peticiones simultáneas del mismo ticket (Codigo 10500), incluso
@@ -14,26 +15,59 @@ const GAP_MS = 300;
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-type Queue = { tail: Promise<unknown>; last: number };
+// Cola en serie con prioridad: las consultas que espera un usuario (prioridad 1)
+// se atienden antes que la sincronización de fondo (prioridad 0).
+type Tarea = { prioridad: number; run: () => Promise<void> };
+type Queue = { tareas: Tarea[]; activa: boolean; last: number };
 const g = globalThis as unknown as { __mpQueues?: Record<string, Queue> };
 g.__mpQueues ??= {};
 
-// Ejecuta `fn` cuando terminen las llamadas anteriores de la misma cola.
-function enqueue<T>(name: string, gapMs: number, fn: () => Promise<T>, label = ""): Promise<T> {
-  const q = (g.__mpQueues![name] ??= { tail: Promise.resolve(), last: 0 });
-  const run = q.tail.then(async () => {
-    const wait = q.last + gapMs - Date.now();
-    if (wait > 0) await sleep(wait);
-    const t0 = Date.now();
-    try {
-      return await fn();
-    } finally {
+const prioridadCtx = new AsyncLocalStorage<number>();
+
+/** Ejecuta `fn` con sus llamadas a Mercado Público en prioridad alta. */
+export function conPrioridad<T>(fn: () => Promise<T>): Promise<T> {
+  return prioridadCtx.run(1, fn);
+}
+
+async function procesar(name: string, gapMs: number) {
+  const q = g.__mpQueues![name];
+  if (q.activa) return;
+  q.activa = true;
+  try {
+    while (q.tareas.length) {
+      // La de mayor prioridad primero; a igual prioridad, por orden de llegada.
+      let i = 0;
+      for (let k = 1; k < q.tareas.length; k++) if (q.tareas[k].prioridad > q.tareas[i].prioridad) i = k;
+      const [t] = q.tareas.splice(i, 1);
+      const wait = q.last + gapMs - Date.now();
+      if (wait > 0) await sleep(wait);
+      await t.run();
       q.last = Date.now();
-      if (process.env.MP_DEBUG) console.log(`[mp-api] ${name} ${label} ${q.last - t0} ms`);
     }
+  } finally {
+    q.activa = false;
+  }
+}
+
+function enqueue<T>(name: string, gapMs: number, fn: () => Promise<T>, label = ""): Promise<T> {
+  const q = (g.__mpQueues![name] ??= { tareas: [], activa: false, last: 0 });
+  const prioridad = prioridadCtx.getStore() ?? 0;
+  return new Promise<T>((resolve, reject) => {
+    q.tareas.push({
+      prioridad,
+      run: async () => {
+        const t0 = Date.now();
+        try {
+          resolve(await fn());
+        } catch (e) {
+          reject(e);
+        } finally {
+          if (process.env.MP_DEBUG) console.log(`[mp-api] ${name} p${prioridad} ${label} ${Date.now() - t0} ms`);
+        }
+      },
+    });
+    void procesar(name, gapMs);
   });
-  q.tail = run.catch(() => undefined);
-  return run;
 }
 
 export class MpRateLimit extends Error {}
@@ -83,6 +117,33 @@ export async function mpGetRetry<T = Record<string, unknown>>(
     }
   }
   return null;
+}
+
+/**
+ * Busca el código de proveedor de un RUT (con puntos y guion: "76.543.210-3").
+ * Null si la empresa no existe en Mercado Público; lanza un error si la API falla.
+ */
+export async function buscarProveedor(rut: string): Promise<{ codigo: string; nombre: string } | null> {
+  const url = `${MP_BASE}/Empresas/BuscarProveedor?rutempresaproveedor=${encodeURIComponent(rut)}&ticket=${MP_TICKET}`;
+  for (let i = 0; i < 5; i++) {
+    const data = await enqueue("mp", GAP_MS, async () => {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(20000), cache: "no-store" });
+        // "No hay resultados" llega como HTTP 500 con { Codigo, Mensaje }.
+        return (await res.json()) as {
+          listaEmpresas?: { CodigoEmpresa?: string; NombreEmpresa?: string }[];
+          Mensaje?: string;
+        };
+      } catch {
+        return null;
+      }
+    }, "BuscarProveedor");
+    const e = data?.listaEmpresas?.[0];
+    if (e?.CodigoEmpresa) return { codigo: String(e.CodigoEmpresa), nombre: String(e.NombreEmpresa ?? "").trim() };
+    if (/no hay resultados/i.test(data?.Mensaje ?? "")) return null;
+    await sleep(1200 * (i + 1));
+  }
+  throw new Error("BuscarProveedor sin respuesta válida");
 }
 
 /** GET a la API v2 de Compra Ágil (lenta: ~15-20 s por página de 50). */
@@ -158,4 +219,9 @@ export function fichaUrl(tipo: string, codigo: string): string {
   return tipo === "Compra Ágil"
     ? `https://buscador.mercadopublico.cl/ficha?code=${encodeURIComponent(codigo)}`
     : `https://www.mercadopublico.cl/Procurement/Modules/RFB/DetailsAcquisition.aspx?idlicitacion=${encodeURIComponent(codigo)}`;
+}
+
+/** Ficha pública de una orden de compra. */
+export function ordenUrl(codigo: string): string {
+  return `https://www.mercadopublico.cl/PurchaseOrder/Modules/PO/DetailsPurchaseOrder.aspx?codigoOC=${encodeURIComponent(codigo)}`;
 }

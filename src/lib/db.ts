@@ -107,6 +107,37 @@ const SCHEMA: string[] = [
   `CREATE INDEX IF NOT EXISTS oportunidades_activas ON oportunidades (estado, cierre)`,
   `CREATE INDEX IF NOT EXISTS oportunidades_pendientes ON oportunidades (cierre)
      WHERE detalle_at IS NULL AND tipo = 'Licitación'`,
+  // Adjudicaciones reales por RUT (ver src/lib/adjudicaciones.ts).
+  `CREATE TABLE IF NOT EXISTS adjudicaciones (
+    rut TEXT NOT NULL,
+    clase TEXT NOT NULL,
+    codigo TEXT NOT NULL,
+    nombre TEXT NOT NULL DEFAULT '',
+    organismo TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
+    monto DOUBLE PRECISION NOT NULL DEFAULT 0,
+    moneda TEXT NOT NULL DEFAULT 'CLP',
+    estado TEXT NOT NULL DEFAULT '',
+    codigo_estado INTEGER NOT NULL DEFAULT 0,
+    fecha DATE NOT NULL,
+    origen TEXT NOT NULL DEFAULT '',
+    items_ganados INTEGER NOT NULL DEFAULT 0,
+    items_total INTEGER NOT NULL DEFAULT 0,
+    intentos INTEGER NOT NULL DEFAULT 0,
+    detalle_at TIMESTAMPTZ,
+    PRIMARY KEY (rut, clase, codigo)
+  )`,
+  `CREATE INDEX IF NOT EXISTS adjudicaciones_fecha ON adjudicaciones (rut, clase, fecha DESC)`,
+  `CREATE TABLE IF NOT EXISTS adjudicaciones_sync (
+    rut TEXT PRIMARY KEY,
+    codigo_proveedor TEXT NOT NULL DEFAULT '',
+    proveedor TEXT NOT NULL DEFAULT '',
+    desde DATE,
+    hasta DATE,
+    actualizado TIMESTAMPTZ,
+    intento TIMESTAMPTZ,
+    error TEXT NOT NULL DEFAULT ''
+  )`,
 ];
 
 // Crea las tablas (idempotente) una sola vez por proceso.

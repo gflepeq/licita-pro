@@ -11,6 +11,17 @@ import {
   updateAppearance,
 } from "@/lib/db";
 import { requireUserId } from "@/lib/actions/auth";
+import { asegurarSincronizacion } from "@/lib/adjudicaciones";
+
+/** Adelanta la carga de adjudicaciones del RUT; si falla, la página la reintenta. */
+async function precargarAdjudicaciones(rut: string) {
+  try {
+    const caps = (await currentUser())?.capacidades ?? [];
+    if (caps.includes("adjudicaciones")) await asegurarSincronizacion(rut);
+  } catch (e) {
+    console.error("[adjudicaciones] precarga", e);
+  }
+}
 
 export type FormState = { error?: string; ok?: boolean } | undefined;
 
@@ -32,6 +43,7 @@ export async function onboardingAction(
     return { error: "Selecciona al menos una región." };
 
   await completeOnboarding(uid, { empresa, rut, rubros, regiones });
+  await precargarAdjudicaciones(rut);
   redirect("/dashboard");
 }
 
@@ -51,6 +63,7 @@ export async function updateProfileAction(
     return { error: "Nombre y empresa son obligatorios." };
 
   await updateProfile(uid, { nombre, empresa, rut, rubros, regiones });
+  await precargarAdjudicaciones(rut);
   revalidatePath("/dashboard", "layout");
   return { ok: true };
 }
